@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import math
+import warnings
+from enum import Enum
+
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from enum import Enum
 from tensordict import TensorDict
 
 from rsl_rl.algorithms import PPO
@@ -33,6 +35,7 @@ _LOSS_TYPE_MAP = {"GAN": AMPLossType.GAN, "LSGAN": AMPLossType.LSGAN, "WGAN": AM
 # full rollout would both let the policy dominate the statistics and make the matching expert
 # draw prohibitively large.
 _NORMALIZER_SAMPLE_CAP = 16384
+_AMP_CHECKPOINT_VERSION = 1
 
 
 def _resolve_step_dt(env: VecEnv, amp_cfg: dict) -> float:
@@ -187,6 +190,101 @@ class AMP(PPO):
             f"disc_lr={disc_learning_rate} replay_capacity={disc_replay_buffer_size} "
             f"replay_samples={self.disc_replay_samples} step_dt={step_dt}"
         )
+
+    # Checkpointing
+    def _checkpoint_metadata(self) -> dict:
+        """Describe the AMP state whose compatibility is required for an exact resume."""
+        return {
+            "loss_type": self.loss_type.name,
+            "frame_size": self.discriminator.frame_size,
+            "history_length": self.discriminator.history_length,
+            "condition_dim": self.condition_dim,
+            "feature_normalization": self.discriminator.feature_normalization,
+            "replay_capacity": self.disc_replay_buffer.capacity,
+            "expert_motion_paths": list(self.data_loader.loaded_motion_paths),
+            "expert_motion_lengths": self.data_loader.motion_lengths.detach().cpu().tolist(),
+            "expert_motion_weights": self.data_loader.motion_weights.detach().cpu().tolist(),
+            "expert_motion_commands": self.data_loader.motion_commands.detach().cpu().tolist(),
+        }
+
+    def save(self) -> dict:
+        """Return PPO and AMP training state for a continuous resume."""
+        saved_dict = super().save()
+        saved_dict["amp_state"] = {
+            "version": _AMP_CHECKPOINT_VERSION,
+            "metadata": self._checkpoint_metadata(),
+            "discriminator_state_dict": self.discriminator.state_dict(),
+            "disc_optimizer_state_dict": self.disc_optimizer.state_dict(),
+            "disc_output_normalizer_state_dict": self.disc_output_normalizer.state_dict(),
+            "disc_replay_buffer_state_dict": self.disc_replay_buffer.state_dict(),
+            "ppo_learning_rate": self.learning_rate,
+            "policy_iteration": self._policy_iteration,
+            "last_disc_info": dict(self._last_disc_info),
+        }
+        return saved_dict
+
+    def load(self, loaded_dict: dict, load_cfg: dict | None, strict: bool) -> bool:
+        """Restore PPO state and, for training resumes, all AMP-specific state.
+
+        Explicit partial loads (for example playback's actor-only load) skip AMP unless the
+        caller sets ``load_cfg["amp"]``. Legacy checkpoints remain loadable, but training from
+        one emits a warning because its discriminator must start from scratch.
+        """
+        load_amp = load_cfg is None or load_cfg.get("amp", False)
+        load_iteration = super().load(loaded_dict, load_cfg, strict)
+        if not load_amp:
+            return load_iteration
+
+        amp_state = loaded_dict.get("amp_state")
+        if amp_state is None:
+            warnings.warn(
+                "Checkpoint has no AMP training state. The discriminator, its optimizer, "
+                "normalization statistics, replay buffer, and update phase will restart. "
+                "Use a checkpoint produced after AMP checkpoint-state support was added for "
+                "a continuous training resume.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return load_iteration
+
+        version = amp_state.get("version")
+        if version != _AMP_CHECKPOINT_VERSION:
+            raise ValueError(
+                f"Unsupported AMP checkpoint version {version}; expected {_AMP_CHECKPOINT_VERSION}."
+            )
+
+        saved_metadata = amp_state.get("metadata", {})
+        current_metadata = self._checkpoint_metadata()
+        mismatches = {
+            key: (saved_metadata.get(key), value)
+            for key, value in current_metadata.items()
+            if saved_metadata.get(key) != value
+        }
+        if mismatches:
+            details = ", ".join(
+                f"{key}: checkpoint={saved!r}, current={current!r}"
+                for key, (saved, current) in mismatches.items()
+            )
+            message = f"AMP checkpoint is incompatible with the current configuration ({details})."
+            if strict:
+                raise ValueError(message)
+            warnings.warn(message, RuntimeWarning, stacklevel=2)
+
+        self.discriminator.load_state_dict(amp_state["discriminator_state_dict"], strict=strict)
+        self.disc_optimizer.load_state_dict(amp_state["disc_optimizer_state_dict"])
+        self.disc_output_normalizer.load_state_dict(
+            amp_state["disc_output_normalizer_state_dict"], strict=strict
+        )
+        self.disc_replay_buffer.load_state_dict(amp_state["disc_replay_buffer_state_dict"])
+        if "ppo_learning_rate" in amp_state:
+            self.learning_rate = float(amp_state["ppo_learning_rate"])
+            for param_group in self.optimizer.param_groups:
+                param_group["lr"] = self.learning_rate
+        self._policy_iteration = int(amp_state["policy_iteration"])
+        self._last_disc_info = {
+            key: float(value) for key, value in amp_state["last_disc_info"].items()
+        }
+        return load_iteration
 
     # Reward computation
     def _style_reward_from_score(self, disc_score: torch.Tensor) -> torch.Tensor:
@@ -420,6 +518,10 @@ class AMP(PPO):
         self._last_disc_info = mean_info
         return mean_info
 
+    def policy_regularization_loss(self, obs):
+        """Optional task-local policy anchor; existing tasks return no extra loss."""
+        return None
+
     # Update (PPO minibatch loop, then the discriminator phase)
     def update(self) -> dict[str, float]:  # noqa: C901
         """Run PPO optimization, then the decoupled AMP discriminator update phase."""
@@ -428,6 +530,8 @@ class AMP(PPO):
         mean_entropy = 0.0
         mean_rnd_loss = 0.0 if self.rnd else None
         mean_symmetry_loss = 0.0 if self.symmetry else None
+        mean_reference_loss = 0.0
+        reference_loss_batches = 0
 
         if self.actor.is_recurrent or self.critic.is_recurrent:
             generator = self.storage.recurrent_mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
@@ -520,6 +624,12 @@ class AMP(PPO):
                 else:
                     symmetry_loss = symmetry_loss.detach()
 
+            reference_loss = self.policy_regularization_loss(batch.observations[:original_batch_size])
+            if reference_loss is not None:
+                loss = loss + reference_loss
+                mean_reference_loss += reference_loss.detach().item()
+                reference_loss_batches += 1
+
             if self.rnd:
                 with torch.no_grad():
                     rnd_state = self.rnd.get_rnd_state(batch.observations[:original_batch_size])
@@ -576,6 +686,8 @@ class AMP(PPO):
             loss_dict["rnd"] = mean_rnd_loss
         if self.symmetry:
             loss_dict["symmetry"] = mean_symmetry_loss
+        if reference_loss_batches:
+            loss_dict["reference_policy"] = mean_reference_loss / reference_loss_batches
         loss_dict.update(disc_info)
         return loss_dict
 

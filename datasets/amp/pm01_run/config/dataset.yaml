@@ -1,0 +1,19 @@
+motions:
+  - file: ../data/01_clip1_positive.npz
+    weight: 1.0
+  - file: ../data/02_clip8_positive.npz
+    weight: 1.0
+  - file: ../data/03_clip2_positive.npz
+    weight: 1.0
+  - file: ../data/04_clip3_positive.npz
+    weight: 1.0
+  - file: ../data/05_clip9_positive.npz
+    weight: 1.0
+  - file: ../data/06_clip10_positive.npz
+    weight: 1.0
+# Input dof_pos is ordered J00..J22 followed by one head joint. Reorder the
+# 23 AMP joints to match the PM01 articulation/discriminator joint layout.
+dof_indices: [0, 6, 12, 1, 7, 13, 18, 2, 8, 14, 19, 3, 9, 15, 20, 4, 10, 16, 21, 5, 11, 17, 22]
+
+# The online discriminator zeroes waist yaw, so the expert frame must do the same.
+zero_dof_indices: [2]

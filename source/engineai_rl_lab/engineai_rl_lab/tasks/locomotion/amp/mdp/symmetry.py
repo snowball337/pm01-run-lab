@@ -1,4 +1,4 @@
-"""Sagittal reflection for the T800 AMP actor and critic observations."""
+"""Sagittal reflection for AMP actor and critic observations."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ from tensordict import TensorDict
 def _joint_reflection(joint_names: list[str]) -> tuple[list[int], list[float]]:
     """Resolve counterparts by anatomical name, independently of articulation order.
 
-    In serial_t800.usd, mirrored pitch axes retain their joint coordinate sign;
-    roll/yaw axes reverse it (including the oblique shoulder and elbow axes).
+    In the T800 and PM01 assets, mirrored pitch axes retain their joint coordinate
+    sign; roll/yaw axes reverse it (including the oblique shoulder and elbow axes).
     """
     names = [name.split("_", 1)[1] for name in joint_names]
     indices, signs = [], []
@@ -21,19 +21,19 @@ def _joint_reflection(joint_names: list[str]) -> tuple[list[int], list[float]]:
             counterpart = name[:-2] + "_R"
         elif name.endswith("_R"):
             counterpart = name[:-2] + "_L"
-        elif name == "TORSO_YAW":
+        elif name in ("TORSO_YAW", "WAIST_YAW"):
             counterpart = name
         else:
-            raise ValueError(f"Unsupported T800 symmetry joint: {name}")
+            raise ValueError(f"Unsupported AMP symmetry joint: {name}")
         if counterpart not in names:
-            raise ValueError(f"Missing T800 symmetry counterpart: {counterpart}")
+            raise ValueError(f"Missing AMP symmetry counterpart: {counterpart}")
         indices.append(names.index(counterpart))
         if "PITCH" in name:
             signs.append(1.0)
         elif "ROLL" in name or "YAW" in name:
             signs.append(-1.0)
         else:
-            raise ValueError(f"Unsupported T800 joint axis: {name}")
+            raise ValueError(f"Unsupported AMP joint axis: {name}")
     return indices, signs
 
 
@@ -47,7 +47,7 @@ def _observation_reflection(env, group: str, action_names: list[str]) -> tuple[l
         if name in ("joint_pos", "joint_vel"):
             asset_cfg = term_cfg.params["asset_cfg"]
             if not asset_cfg.preserve_order:
-                raise ValueError("T800 symmetry requires explicitly ordered joint observations.")
+                raise ValueError("AMP symmetry requires explicitly ordered joint observations.")
             term_indices, term_signs = _joint_reflection(asset_cfg.joint_names)
         elif name == "actions":
             term_indices, term_signs = _joint_reflection(action_names)
@@ -57,8 +57,10 @@ def _observation_reflection(env, group: str, action_names: list[str]) -> tuple[l
             term_indices, term_signs = [0, 1, 2], [1.0, -1.0, 1.0]
         elif name == "velocity_commands":
             term_indices, term_signs = [0, 1, 2], [1.0, -1.0, -1.0]
+        elif name == "heading_error":
+            term_indices, term_signs = [0], [-1.0]
         else:
-            raise ValueError(f"No T800 symmetry rule for observation {group}.{name}")
+            raise ValueError(f"No AMP symmetry rule for observation {group}.{name}")
 
         width = len(term_indices)
         size = math.prod(shape)
@@ -74,14 +76,14 @@ def _observation_reflection(env, group: str, action_names: list[str]) -> tuple[l
 
 def _reflect(env, value: torch.Tensor, group: str) -> torch.Tensor:
     """Cache the signed permutation on the batch device, then reflect its last axis."""
-    cache = getattr(env, "_t800_symmetry_cache", None)
+    cache = getattr(env, "_amp_symmetry_cache", None)
     if cache is None:
-        cache = env._t800_symmetry_cache = {}
+        cache = env._amp_symmetry_cache = {}
     key = (group, value.device, value.dtype)
     if key not in cache:
         action_cfg = env.cfg.actions.joint_pos
         if not action_cfg.preserve_order or len(action_cfg.joint_names) != 23:
-            raise ValueError("T800 symmetry requires the ordered 23-joint position action.")
+            raise ValueError("AMP symmetry requires the ordered 23-joint position action.")
         if group == "actions":
             indices, signs = _joint_reflection(action_cfg.joint_names)
         else:
@@ -92,7 +94,7 @@ def _reflect(env, value: torch.Tensor, group: str) -> torch.Tensor:
         )
     indices, signs = cache[key]
     if value.shape[-1] != len(indices):
-        raise ValueError(f"T800 symmetry {group}: expected {len(indices)} features, got {value.shape[-1]}")
+        raise ValueError(f"AMP symmetry {group}: expected {len(indices)} features, got {value.shape[-1]}")
     return value.index_select(-1, indices) * signs
 
 
@@ -122,3 +124,15 @@ def compute_t800_symmetry(
     if actions is not None:
         augmented_actions = torch.cat((actions, _reflect(env, actions, "actions")), dim=0)
     return augmented_obs, augmented_actions
+
+
+def compute_pm01_symmetry(
+    env, obs: TensorDict | None = None, actions: torch.Tensor | None = None
+) -> tuple[TensorDict | None, torch.Tensor | None]:
+    """Return original PM01 samples followed by their sagittal reflections.
+
+    PM01 and T800 use the same left/right joint-coordinate convention: pitch
+    coordinates retain their sign while roll and yaw coordinates reverse it.
+    The PM01 heading-closed-loop tasks additionally mirror ``heading_error``.
+    """
+    return compute_t800_symmetry(env=env, obs=obs, actions=actions)

@@ -77,3 +77,63 @@ class DiscReplayBuffer:
             raise RuntimeError("Cannot sample from an empty replay buffer.")
         indices = torch.randint(0, self.sample_count, (num_samples,), device=self.device)
         return self._buffer[indices]
+
+    def state_dict(self) -> dict:
+        """Return a compact, portable snapshot of the valid replay samples.
+
+        The backing tensor is allocated at full capacity, but it may only be partly populated
+        during an early checkpoint. Cloning just the valid prefix onto CPU prevents PyTorch from
+        serializing unused storage and keeps the checkpoint independent of the training device.
+        """
+        samples = None
+        if self._buffer is not None and self.sample_count > 0:
+            samples = self._buffer[: self.sample_count].detach().cpu().clone()
+        return {
+            "version": 1,
+            "capacity": self.capacity,
+            "head": self._head,
+            "total_samples": self._total_samples,
+            "samples": samples,
+        }
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        """Restore a snapshot produced by :meth:`state_dict`."""
+        version = state_dict.get("version")
+        if version != 1:
+            raise ValueError(f"Unsupported discriminator replay-buffer checkpoint version: {version}.")
+
+        saved_capacity = int(state_dict["capacity"])
+        if saved_capacity != self.capacity:
+            raise ValueError(
+                "Discriminator replay-buffer capacity mismatch: "
+                f"checkpoint={saved_capacity}, current={self.capacity}."
+            )
+
+        head = int(state_dict["head"])
+        total_samples = int(state_dict["total_samples"])
+        if total_samples < 0:
+            raise ValueError(f"Invalid replay-buffer total sample count: {total_samples}.")
+        if not 0 <= head < self.capacity:
+            raise ValueError(f"Invalid replay-buffer head {head} for capacity {self.capacity}.")
+
+        samples = state_dict.get("samples")
+        expected_count = min(total_samples, self.capacity)
+        if samples is None:
+            if expected_count != 0:
+                raise ValueError("Replay-buffer checkpoint is missing its valid samples.")
+            self._buffer = None
+        else:
+            if samples.ndim < 2 or samples.shape[0] != expected_count:
+                raise ValueError(
+                    "Replay-buffer sample count mismatch: "
+                    f"checkpoint tensor={tuple(samples.shape)}, expected first dimension={expected_count}."
+                )
+            self._buffer = torch.zeros(
+                (self.capacity, *samples.shape[1:]),
+                dtype=samples.dtype,
+                device=self.device,
+            )
+            self._buffer[:expected_count].copy_(samples.to(self.device))
+
+        self._head = head
+        self._total_samples = total_samples

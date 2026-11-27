@@ -26,6 +26,17 @@ parser.add_argument("--num_envs", type=int, default=None, help="Number of enviro
 parser.add_argument("--task", type=str, default=None, help="Name of the task.")
 parser.add_argument("--seed", type=int, default=None, help="Seed used for the environment")
 parser.add_argument("--max_iterations", type=int, default=None, help="RL Policy training iterations.")
+parser.add_argument(
+    "--warm_start_checkpoint",
+    type=str,
+    default=None,
+    help=(
+        "Initialize actor and critic from an exact checkpoint path while resetting "
+        "the PPO optimizer, iteration counter, and all AMP training state."
+    ),
+)
+parser.add_argument("--resume_checkpoint_path", type=Path, default=None,
+                    help="Resume full PPO/AMP state from an exact checkpoint path.")
 parser.add_argument("--video", action="store_true", default=False, help="Record videos during training.")
 parser.add_argument("--video_length", type=int, default=200, help="Length of the recorded video in steps.")
 parser.add_argument("--video_interval", type=int, default=2000, help="Interval between video recordings in steps.")
@@ -35,6 +46,11 @@ cli_args.add_rsl_rl_args(parser)
 # append AppLauncher cli args
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
+if args_cli.resume_checkpoint_path is not None and (args_cli.warm_start_checkpoint is not None or args_cli.load_run is not None or args_cli.checkpoint is not None):
+    parser.error("--resume_checkpoint_path cannot be combined with warm start or run/checkpoint lookup.")
+
+if args_cli.task == "AMP-Run-Turn-Natural-Symmetric-Flat-PM01-v1":
+    parser.error("Run/turn v1 has an invalid AMP history layout. Use AMP-Run-Turn-Natural-Symmetric-Flat-PM01-v2 and warm-start the frozen straight checkpoint; do not resume v1.")
 
 # enable cameras to record video
 if args_cli.video:
@@ -87,6 +103,21 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         args_cli.max_iterations if args_cli.max_iterations is not None else agent_cfg.max_iterations
     )
 
+    resume_exact_path = None
+    if args_cli.resume_checkpoint_path is not None:
+        resume_exact_path = args_cli.resume_checkpoint_path.expanduser().resolve()
+        if not resume_exact_path.is_file():
+            raise FileNotFoundError(f"Resume checkpoint does not exist: {resume_exact_path}")
+        agent_cfg.resume = True
+
+    warm_start_path = None
+    if args_cli.warm_start_checkpoint is not None:
+        if agent_cfg.resume:
+            raise ValueError("--warm_start_checkpoint cannot be combined with --resume or --checkpoint.")
+        warm_start_path = Path(args_cli.warm_start_checkpoint).expanduser().resolve()
+        if not warm_start_path.is_file():
+            raise FileNotFoundError(f"Warm-start checkpoint does not exist: {warm_start_path}")
+
     # set the environment seed
     # note: certain randomizations occur in the environment initialization so we set the seed here
     env_cfg.seed = agent_cfg.seed
@@ -134,10 +165,24 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     )
     # write git state to logs
     runner.add_git_repo_to_log(__file__)
-    # save resume path before creating a new log_dir
-    if agent_cfg.resume:
+    warm_start_load_cfg = {
+        "actor": True,
+        "critic": True,
+        "optimizer": False,
+        "iteration": False,
+        "rnd": False,
+        "amp": False,
+    }
+    if warm_start_path is not None:
+        print(f"[INFO]: Warm-starting actor and critic from: {warm_start_path}")
+        runner.load(str(warm_start_path), load_cfg=warm_start_load_cfg)
+        if runner.current_learning_iteration != 0:
+            raise RuntimeError("Warm start unexpectedly restored the training iteration counter.")
+    elif agent_cfg.resume:
         # get path to previous checkpoint
-        resume_path = get_checkpoint_path(log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint)
+        resume_path = str(resume_exact_path) if resume_exact_path is not None else get_checkpoint_path(
+            log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint
+        )
         print(f"[INFO]: Loading model checkpoint from: {resume_path}")
         # load previously trained model
         runner.load(resume_path)
@@ -145,6 +190,14 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # dump the configuration into log-directory
     dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
     dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
+    if warm_start_path is not None:
+        dump_yaml(
+            os.path.join(log_dir, "params", "warm_start.yaml"),
+            {
+                "checkpoint": str(warm_start_path),
+                "load_cfg": warm_start_load_cfg,
+            },
+        )
     # dump_pickle(os.path.join(log_dir, "params", "env.pkl"), env_cfg)
     # dump_pickle(os.path.join(log_dir, "params", "agent.pkl"), agent_cfg)
 
